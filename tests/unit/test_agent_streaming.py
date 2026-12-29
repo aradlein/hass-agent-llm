@@ -2111,3 +2111,156 @@ class TestToolResultDatetimeSerialization:
         assert tool_content["state"] == "playing"
         assert tool_content["last_updated"] == "2026-05-10T12:00:00"
         assert tool_content["scheduled_date"] == "2026-05-11"
+
+
+class TestStreamingToolResultAdapter:
+    """Regression tests for ToolHandlerAPIInstance returning llm.ToolResult (issue #63)."""
+
+    @pytest.mark.asyncio
+    async def test_async_call_tool_returns_llm_tool_result_when_available(self, agent, mock_hass):
+        """When HA defines llm.ToolResult, async_call_tool wraps results in it."""
+        from dataclasses import asdict, dataclass
+        from typing import Any
+
+        from homeassistant.helpers import llm
+
+        from custom_components.home_agent.const import CONF_TOOLS_MAX_CALLS_PER_TURN
+
+        @dataclass
+        class FakeToolResult:
+            data: dict[str, Any]
+            error: bool = False
+
+        agent.config[CONF_STREAMING_ENABLED] = True
+        agent.config[CONF_TOOLS_MAX_CALLS_PER_TURN] = 2
+
+        mock_input = MagicMock(spec=ha_conversation.ConversationInput)
+        mock_input.text = "Turn on the light"
+        mock_input.conversation_id = "test-conv-tool-result"
+        mock_input.language = "en"
+        mock_input.context = MagicMock()
+        mock_input.device_id = None
+
+        mock_chat_log_instance = MagicMock()
+        mock_chat_log_instance.delta_listener = MagicMock()
+        mock_chat_log_instance.unresponded_tool_results = []
+
+        async def mock_empty_content_stream(*args, **kwargs):
+            for _ in []:
+                yield
+
+        mock_chat_log_instance.async_add_delta_content_stream = mock_empty_content_stream
+
+        mock_result = MagicMock(spec=ha_conversation.ConversationResult)
+        mock_result.conversation_id = "test-conv-tool-result"
+
+        async def mock_stream_gen(*args, **kwargs):
+            yield "data: {}"
+
+        with (
+            patch(
+                "homeassistant.components.conversation.chat_log.current_chat_log"
+            ) as mock_chat_log,
+            patch.object(agent, "_call_llm_streaming", side_effect=mock_stream_gen),
+            patch(
+                "homeassistant.components.conversation.async_get_result_from_chat_log",
+                return_value=mock_result,
+            ),
+            patch.object(llm, "ToolResult", FakeToolResult, create=True),
+        ):
+            mock_chat_log.get.return_value = mock_chat_log_instance
+            await agent.async_process(mock_input)
+
+            api_instance = mock_chat_log_instance.llm_api
+            assert api_instance is not None
+
+            tool_input = llm.ToolInput(
+                id="call_1", tool_name="ha_control", tool_args={"action": "turn_on"}
+            )
+
+            # 1. Dict tool result
+            with patch.object(
+                agent.tool_handler,
+                "execute_tool",
+                new=AsyncMock(return_value={"success": True}),
+            ):
+                res_dict = await api_instance.async_call_tool(tool_input)
+            assert isinstance(res_dict, FakeToolResult)
+            assert res_dict.data == {"success": True}
+            assert asdict(res_dict)["data"] == {"success": True}
+
+            # 2. Exception during tool execution
+            with patch.object(
+                agent.tool_handler,
+                "execute_tool",
+                new=AsyncMock(side_effect=RuntimeError("boom")),
+            ):
+                res_err = await api_instance.async_call_tool(tool_input)
+            assert isinstance(res_err, FakeToolResult)
+            assert res_err.data == {"error": "boom"}
+            assert asdict(res_err)["data"] == {"error": "boom"}
+
+            # 3. Max calls per turn limit reached
+            res_limit = await api_instance.async_call_tool(tool_input)
+            assert isinstance(res_limit, FakeToolResult)
+            assert "error" in res_limit.data
+            assert asdict(res_limit)["data"] == res_limit.data
+
+    @pytest.mark.asyncio
+    async def test_async_call_tool_returns_dict_when_tool_result_unavailable(
+        self, agent, mock_hass
+    ):
+        """When HA does not define llm.ToolResult, async_call_tool returns a plain dict."""
+        from homeassistant.helpers import llm
+
+        assert not hasattr(llm, "ToolResult")
+
+        agent.config[CONF_STREAMING_ENABLED] = True
+
+        mock_input = MagicMock(spec=ha_conversation.ConversationInput)
+        mock_input.text = "Turn on the light"
+        mock_input.conversation_id = "test-conv-dict"
+        mock_input.language = "en"
+        mock_input.context = MagicMock()
+        mock_input.device_id = None
+
+        mock_chat_log_instance = MagicMock()
+        mock_chat_log_instance.delta_listener = MagicMock()
+        mock_chat_log_instance.unresponded_tool_results = []
+
+        async def mock_empty_content_stream(*args, **kwargs):
+            for _ in []:
+                yield
+
+        mock_chat_log_instance.async_add_delta_content_stream = mock_empty_content_stream
+
+        mock_result = MagicMock(spec=ha_conversation.ConversationResult)
+        mock_result.conversation_id = "test-conv-dict"
+
+        async def mock_stream_gen(*args, **kwargs):
+            yield "data: {}"
+
+        with (
+            patch(
+                "homeassistant.components.conversation.chat_log.current_chat_log"
+            ) as mock_chat_log,
+            patch.object(agent, "_call_llm_streaming", side_effect=mock_stream_gen),
+            patch(
+                "homeassistant.components.conversation.async_get_result_from_chat_log",
+                return_value=mock_result,
+            ),
+        ):
+            mock_chat_log.get.return_value = mock_chat_log_instance
+            await agent.async_process(mock_input)
+
+            api_instance = mock_chat_log_instance.llm_api
+            tool_input = llm.ToolInput(
+                id="call_2", tool_name="ha_control", tool_args={"action": "turn_on"}
+            )
+            with patch.object(
+                agent.tool_handler,
+                "execute_tool",
+                new=AsyncMock(return_value={"success": True}),
+            ):
+                res = await api_instance.async_call_tool(tool_input)
+            assert res == {"success": True}
