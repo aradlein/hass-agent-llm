@@ -1002,7 +1002,15 @@ class HomeAgent(
                 self.max_calls_per_turn = max_calls_per_turn
                 self.calls_this_turn = 0
 
-            async def async_call_tool(self, tool_input: llm.ToolInput) -> dict:
+            @staticmethod
+            def _format_tool_result(payload: dict[str, Any]) -> Any:
+                """Wrap tool result in llm.ToolResult when supported by Home Assistant."""
+                tool_result_cls = getattr(llm, "ToolResult", None)
+                if tool_result_cls is not None:
+                    return tool_result_cls(data=payload)
+                return payload
+
+            async def async_call_tool(self, tool_input: llm.ToolInput) -> Any:
                 """Execute tool via tool_handler."""
                 # Enforce max calls per turn limit
                 if self.calls_this_turn >= self.max_calls_per_turn:
@@ -1011,7 +1019,7 @@ class HomeAgent(
                         f"Skipping tool '{tool_input.tool_name}'."
                     )
                     _LOGGER.warning(error_msg)
-                    return {"error": error_msg}
+                    return self._format_tool_result({"error": error_msg})
 
                 self.calls_this_turn += 1
 
@@ -1020,10 +1028,11 @@ class HomeAgent(
                         tool_input.tool_name, tool_input.tool_args, self.conversation_id
                     )
                     self.metrics["tool_calls"] += 1
-                    return result if isinstance(result, dict) else {"result": str(result)}
+                    payload = result if isinstance(result, dict) else {"result": str(result)}
+                    return self._format_tool_result(payload)
                 except Exception as err:
                     _LOGGER.error("Tool execution failed: %s", err, exc_info=True)
-                    return {"error": str(err)}
+                    return self._format_tool_result({"error": str(err)})
 
         # Initialize metrics that will be passed to the adapter
         metrics: dict[str, Any] = {
@@ -1221,12 +1230,17 @@ class HomeAgent(
                             return obj.isoformat()
                         raise TypeError("Object of type %s is not JSON serializable" % type(obj))
 
+                    tool_result = content_item.tool_result
+                    tool_result_cls = getattr(llm, "ToolResult", None)
+                    if tool_result_cls is not None and isinstance(tool_result, tool_result_cls):
+                        tool_result = tool_result.data
+
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": content_item.tool_call_id,
                             "name": content_item.tool_name,
-                            "content": json.dumps(content_item.tool_result, default=json_encoder),
+                            "content": json.dumps(tool_result, default=json_encoder),
                         }
                     )
 
